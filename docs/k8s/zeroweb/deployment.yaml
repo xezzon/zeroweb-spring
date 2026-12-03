@@ -1,0 +1,478 @@
+# ZeroWeb 的工作负载定义：内置的单节点 PostgreSQL，以及四个业务服务。
+# 业务服务镜像固定使用 latest（对应 GitHub Release 中的预发布镜像），并始终拉取最新层；
+# 如需可复现部署，改为具体版本号并把 imagePullPolicy 调回 IfNotPresent。
+# 配置来自 kustomization.yaml 中的 configMapGenerator，密钥来自 secret.yaml。
+# 所有服务的 actuator 端口仅供集群内的探针使用，不通过 Service 对外暴露。
+
+# PostgreSQL 数据库。
+# 使用 StatefulSet 而非 Deployment，是为了让 Pod 重建后保持稳定名称（postgres-0）与 PVC 绑定关系。
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: database
+spec:
+  serviceName: postgres  # 对应 network.yaml 中的 Service，用于提供稳定的 DNS 名
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/component: database
+    spec:
+      automountServiceAccountToken: false
+      # 官方镜像需要以 root 启动：先把 PVC 的属主改为 postgres，再通过 gosu 降权到 uid 70。
+      # 强制 runAsNonRoot 会让 initdb 因数据目录属主不符而失败，因此这里只收敛 seccomp 与组权限。
+      securityContext:
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:18-alpine
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+          env:
+            # 首次启动时创建的业务库，与 db-config 的 DB_URL 中的库名对应
+            - name: POSTGRES_DB
+              value: zeroweb
+            # 超级用户名与口令取自 Secret，避免出现在版本库中
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: DB_USERNAME
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: DB_PASSWORD
+            # PostgreSQL 18 起镜像默认 PGDATA 为 /var/lib/postgresql/18/docker，
+            # 显式指回 PVC 挂载点，否则数据会落在容器可写层
+            - name: PGDATA
+              value: /var/lib/postgresql/data
+          ports:
+            - containerPort: 5432
+              name: postgres
+          volumeMounts:
+            - name: postgresql-data
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "1Gi"
+              cpu: "500m"
+          # 启动期可能包含崩溃恢复，给足 5 分钟；liveness 在启动成功后才生效
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            periodSeconds: 5
+            failureThreshold: 60
+          # pg_isready 可接受连接即视为存活；readiness 同时作为 Service 摘流依据
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: postgresql-data
+          persistentVolumeClaim:
+            claimName: postgresql-pvc
+
+---
+# 系统管理服务（HTTP 10001、gRPC 10002、actuator 10009）。
+# 网关通过 /admin/auth/self 向其校验 JWT，因此它是其余服务可用性的前置依赖。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zeroweb-service-admin
+  labels:
+    app.kubernetes.io/name: zeroweb-service-admin
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/runtime: java
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zeroweb-service-admin
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zeroweb-service-admin
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/runtime: java
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: admin
+        image: ghcr.io/xezzon/zeroweb-service-admin:latest
+        imagePullPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        # 数据库账号与 JWT 密钥以 Secret 注入；其余为共享 ConfigMap
+        envFrom:
+        - secretRef:
+            name: db-secret
+        - secretRef:
+            name: zeroweb-root-password  # root 账号的初始口令
+        - configMapRef:
+            name: db-config
+        - configMapRef:
+            name: otlp-config
+        - configMapRef:
+            name: grpc-config
+        env:
+        - name: server.servlet.context-path
+          value: "/admin"
+        # 覆盖 grpc-config 中的集群地址：本服务自身提供 gRPC 服务端，内部调用走本 Pod
+        - name: spring.grpc.client.channels.admin.address
+          value: "localhost:10002"
+        ports:
+        - containerPort: 10001
+          name: http
+        - containerPort: 10002
+          name: grpc
+        - containerPort: 10009
+          name: actuator
+        volumeMounts:
+          - name: jwt-key-volume
+            mountPath: /app/resources/pem
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        # JVM 服务启动较慢，用 startupProbe 覆盖启动期，liveness 在启动成功后生效
+        startupProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 5
+          failureThreshold: 30
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 10
+          timeoutSeconds: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: actuator
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+        # JWT 签发与验签所用的密钥对（PEM 文件），由运维单独生成并放入 Secret
+        - name: jwt-key-volume
+          secret:
+            secretName: jwt-key
+
+---
+# 开放平台服务（HTTP 10011、gRPC 10012、actuator 10019）。
+# 对外只暴露 HTTP，第三方应用以摘要换取 JWT 后经此转发到目标接口。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zeroweb-service-open
+  labels:
+    app.kubernetes.io/name: zeroweb-service-open
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/runtime: java
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zeroweb-service-open
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zeroweb-service-open
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/runtime: java
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: open
+        image: ghcr.io/xezzon/zeroweb-service-open:latest
+        imagePullPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        envFrom:
+        - secretRef:
+            name: db-secret
+        - configMapRef:
+            name: db-config
+        - configMapRef:
+            name: otlp-config
+        - configMapRef:
+            name: grpc-config
+        env:
+        - name: server.servlet.context-path
+          value: "/open"
+        ports:
+        - containerPort: 10011
+          name: http
+        - containerPort: 10012
+          name: grpc
+        - containerPort: 10019
+          name: actuator
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        startupProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 5
+          failureThreshold: 30
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 10
+          timeoutSeconds: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: actuator
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+
+---
+# 附件管理服务（HTTP 10021、gRPC 10022、actuator 10029）。
+# 上传的文件保存在 PVC 中，因此该服务有状态，副本数受 ReadWriteOnce 卷限制。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zeroweb-service-file
+  labels:
+    app.kubernetes.io/name: zeroweb-service-file
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/runtime: java
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zeroweb-service-file
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zeroweb-service-file
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/runtime: java
+    spec:
+      automountServiceAccountToken: false
+      # 上传目录由 fsGroup 授权给容器用户写入
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: file
+        image: ghcr.io/xezzon/zeroweb-service-file:latest
+        imagePullPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        envFrom:
+        - secretRef:
+            name: db-secret
+        - configMapRef:
+            name: db-config
+        - configMapRef:
+            name: otlp-config
+        - configMapRef:
+            name: grpc-config
+        env:
+        # 上传根目录，必须与下方 volumeMounts 的 mountPath 一致
+        - name: ZEROWEB_FS_BASEPATH
+          value: "/srv/zeroweb/Uploads"
+        - name: server.servlet.context-path
+          value: "/file"
+        # 覆盖 grpc-config 中的集群地址：本服务自身提供 gRPC 服务端，内部调用走本 Pod
+        - name: spring.grpc.client.channels.file.address
+          value: "localhost:10022"
+        ports:
+        - containerPort: 10021
+          name: http
+        - containerPort: 10022
+          name: grpc
+        - containerPort: 10029
+          name: actuator
+        volumeMounts:
+        - name: file-storage
+          mountPath: /srv/zeroweb/Uploads
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        startupProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 5
+          failureThreshold: 30
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 10
+          timeoutSeconds: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: actuator
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+        - name: file-storage
+          persistentVolumeClaim:
+            claimName: file-pvc
+
+---
+# 研发平台服务（HTTP 10991、gRPC 10992、actuator 10999）。
+# 负责国际化内容；对外只暴露 HTTP。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zeroweb-service-dev
+  labels:
+    app.kubernetes.io/name: zeroweb-service-dev
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/runtime: java
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zeroweb-service-dev
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zeroweb-service-dev
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/runtime: java
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: dev
+        image: ghcr.io/xezzon/zeroweb-service-dev:latest
+        imagePullPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        envFrom:
+        - secretRef:
+            name: db-secret
+        - configMapRef:
+            name: db-config
+        - configMapRef:
+            name: otlp-config
+        - configMapRef:
+            name: grpc-config
+        env:
+        - name: server.servlet.context-path
+          value: "/dev"
+        ports:
+        - containerPort: 10991
+          name: http
+        - containerPort: 10992
+          name: grpc
+        - containerPort: 10999
+          name: actuator
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        startupProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 5
+          failureThreshold: 30
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: actuator
+          periodSeconds: 10
+          timeoutSeconds: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: actuator
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3

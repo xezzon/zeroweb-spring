@@ -1,0 +1,21 @@
+# PostgreSQL 的网络隔离。默认不限制入站时，集群内任何 Pod 都能连到 5432。
+# 这里只放行带 backend 标签的业务 Pod，且必须与 PostgreSQL 同命名空间。
+# 该策略需要 CNI 支持 NetworkPolicy（如 Calico、Cilium）才会生效。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-backend
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: backend
+      ports:
+        - protocol: TCP
+          port: 5432

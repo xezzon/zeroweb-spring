@@ -1,0 +1,32 @@
+# ZeroWeb 在 Kubernetes 上的部署入口，执行 `kubectl apply -k docs/k8s` 即可部署全部资源。
+# 集群需已安装 Gateway API CRD 与 Traefik（见 network.yaml）。
+# secret.yaml 含数据库账号、root 口令与 JWT 密钥，未纳入版本控制（见 .gitignore）。
+# 部署前按 README.md 的说明创建，可参考 secret.example.yaml。
+namespace: zeroweb
+
+resources:
+  # 命名空间
+  - zeroweb/namespace.yaml
+  # Secret：不入库，内容需与 config 目录、deployment.yaml 中的引用保持一致
+  - zeroweb/secret.yaml
+  # PVC：PostgreSQL 数据目录与附件上传目录
+  - zeroweb/storage.yaml
+  # 工作负载：PostgreSQL 与四个业务服务
+  - zeroweb/deployment.yaml
+  # Service、Gateway、HTTPRoute 与中间件
+  - zeroweb/network.yaml
+  # NetworkPolicy：PostgreSQL 只接受业务 Pod 访问
+  - zeroweb/network-policy.yaml
+
+# ConfigMap 由 kustomize 生成：内容变化会改变生成的 ConfigMap 名称，
+# Deployment 的 envFrom 引用随之更新，从而触发滚动重启，无需手动重启 Pod。
+configMapGenerator:
+  - name: db-config
+    envs:
+      - zeroweb/config/db.env
+  - name: otlp-config
+    envs:
+      - zeroweb/config/otlp.env
+  - name: grpc-config
+    envs:
+      - zeroweb/config/grpc.env

@@ -1,0 +1,226 @@
+# 服务的内网访问入口与集群边缘的网关配置。
+# 业务服务只通过 ClusterIP Service 暴露，外部流量统一经 HTTPRoute → Gateway → Traefik 进入。
+
+# PostgreSQL 的稳定访问地址，db-config 的 DB_URL 中的主机名即此 Service 名
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  ports:
+    - port: 5432
+      targetPort: postgres
+      protocol: TCP
+      name: postgres
+  selector:
+    app.kubernetes.io/name: postgres
+
+---
+# 系统管理服务：HTTP 供网关校验 JWT 与管理端访问，gRPC 供其他服务调用
+apiVersion: v1
+kind: Service
+metadata:
+  name: zeroweb-service-admin
+spec:
+  ports:
+    - port: 10001
+      targetPort: http
+      protocol: TCP
+      name: http-admin
+    - port: 10002
+      targetPort: grpc
+      protocol: TCP
+      name: grpc-admin
+  selector:
+    app.kubernetes.io/name: zeroweb-service-admin
+
+---
+# 开放平台服务：仅暴露 HTTP，第三方应用的请求经网关转发到此
+apiVersion: v1
+kind: Service
+metadata:
+  name: zeroweb-service-open
+spec:
+  ports:
+    - port: 10011
+      targetPort: http
+      protocol: TCP
+      name: http-open
+  selector:
+    app.kubernetes.io/name: zeroweb-service-open
+
+---
+# 附件管理服务：HTTP 供网关转发，gRPC 供其他服务调用
+apiVersion: v1
+kind: Service
+metadata:
+  name: zeroweb-service-file
+spec:
+  ports:
+    - port: 10021
+      targetPort: http
+      protocol: TCP
+      name: http-file
+    - port: 10022
+      targetPort: grpc
+      protocol: TCP
+      name: grpc-file
+  selector:
+    app.kubernetes.io/name: zeroweb-service-file
+
+---
+# 研发平台服务：仅暴露 HTTP
+apiVersion: v1
+kind: Service
+metadata:
+  name: zeroweb-service-dev
+spec:
+  ports:
+    - port: 10991
+      targetPort: http
+      protocol: TCP
+      name: http-dev
+  selector:
+    app.kubernetes.io/name: zeroweb-service-dev
+
+---
+# 网关：使用 Traefik 的 Gateway API 实现。监听 8000 端口，只接受本命名空间内的 HTTPRoute 挂载。
+# traefik 的 GatewayClass 需由集群管理员预先安装。
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: zeroweb-gateway
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: http
+      port: 8000
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same
+
+---
+# JWT 校验中间件：每个请求先转发到系统管理服务的 /admin/auth/self，
+# 由其校验并返回身份信息，再把响应头回填给下游服务。
+# 与 docker 部署的 traefik/conf.d/dynamic/middlewares.toml 保持等价。
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: jwt-auth
+spec:
+  forwardAuth:
+    address: "http://zeroweb-service-admin.zeroweb.svc.cluster.local:10001/admin/auth/self"
+    # 校验通过后由网关写入下游请求的响应头，下游据此获取身份、公钥与会话 ID
+    authResponseHeaders:
+      - "Authorization"
+      - "X-Public-Key"
+      - "X-SESSION-ID"
+    # 需要随校验请求一起转发的请求头
+    authRequestHeaders:
+      - "X-SESSION-ID"
+
+---
+# CORS 中间件。accessControlAllowOriginList 为示例域名，需替换为实际前端地址。
+# 允许任意请求头、不携带凭证，适用于当前的管理端调用方式。
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: cors
+spec:
+  headers:
+    accessControlAllowMethods:
+      - "OPTIONS"
+      - "GET"
+      - "POST"
+      - "PUT"
+      - "DELETE"
+      - "PATCH"
+    accessControlAllowHeaders:
+      - "*"
+    accessControlAllowOriginList:
+      - "https://admin.example.com"
+    accessControlMaxAge: 100
+    addVaryHeader: true
+
+---
+# 对外路由：按路径前缀把请求分发到各服务，并统一挂载 JWT 校验与 CORS。
+# Gateway API 的 path 匹配默认按路径前缀（PathPrefix）处理。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: zeroweb-route-api
+spec:
+  parentRefs:
+    - name: zeroweb-gateway
+  hostnames:
+    - api.example.com
+  rules:
+    - matches:
+        - path:
+            value: /admin
+      backendRefs:
+        - name: zeroweb-service-admin
+          port: 10001
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: jwt-auth
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: cors
+    - matches:
+        - path:
+            value: /open
+      backendRefs:
+        - name: zeroweb-service-open
+          port: 10011
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: jwt-auth
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: cors
+    - matches:
+        - path:
+            value: /file
+      backendRefs:
+        - name: zeroweb-service-file
+          port: 10021
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: jwt-auth
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: cors
+    - matches:
+        - path:
+            value: /dev
+      backendRefs:
+        - name: zeroweb-service-dev
+          port: 10991
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: jwt-auth
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: cors

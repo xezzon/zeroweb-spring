@@ -1,0 +1,28 @@
+# 持久化存储声明。集群需提供默认 StorageClass，或在此显式指定 storageClassName。
+# ReadWriteOnce 表示卷在同一时间只能被单个节点以读写方式挂载。
+# 这两个 PVC 的容量与访问模式需与所挂载的工作负载匹配，见 deployment.yaml。
+
+# PostgreSQL 数据目录
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgresql-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+# 附件管理服务的上传目录，与 ZEROWEB_FS_BASEPATH 对应
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: file-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 50Gi
